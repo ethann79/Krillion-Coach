@@ -2,32 +2,26 @@
 import os
 import re
 
-from typing import Literal
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
 from ollama import chat
 # Pydantic checks that the AI's response has the structure we expect.
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 load_dotenv()
 
 # These classes are data blueprints. They tell Pydantic and OpenAI exactly what one suggestion and one complete response should look like.
 class Suggestion(BaseModel):
-    # literal which was imported allows us to specify that a category can only be one of the three strings.
-    category: Literal["Safe", "Deep cut", "Gem"]
     answer: str
     explanation: str
     risk: str
 
 class CoachResponse(BaseModel):
-    # This is a list containing Suggestion objects.
-    # min_length=3 and max_length=3 mean that the AI must return
-    # exactly three suggestions.
-    suggestions: list[Suggestion] = Field(
-       min_length=3,
-       max_length=3,
-    )
+    # Each category has its own required field in the AI response.
+    safe: Suggestion
+    deep_cut: Suggestion
+    gem: Suggestion
 
 def response_to_suggestion_list(result):
     """
@@ -89,18 +83,20 @@ DEMO_SUGGESTIONS = [
     },
 ]
 
-# this is the system prompt that we send to OpenAI. It tells the AI what its job is and what rules it should follow when generating suggestions.
+# Both AI providers get these instructions when generating suggestions.
 SYSTEM_PROMPT = """
 You are Krillion Coach, an assistant for the game krillion.io.
 
 Your job is to suggest answers that correctly match the player's prompt while
 trying to find answers that other players may be less likely to enter.
 
-Return exactly three different suggestions, one safe, one deep cut, and one gem.:
+Return three different suggestions using these JSON fields:
 
-1. Safe: clearly correct, but possibly common.
-2. Deep cut: less obvious, while still factually defensible.
-3. Gem: the most interesting rare candidate you can find.
+1. safe: clearly correct, but possibly common.
+2. deep_cut: less obvious, while still factually defensible.
+3. gem: the most interesting rare candidate you can find.
+
+Each field contains an answer, a short explanation, and a short risk.
 
 Important rules:
 
@@ -114,6 +110,68 @@ Important rules:
 - The risk field may describe possible game-database ambiguity, but it
   must not be used to excuse an answer that is already known to be wrong.
 """
+
+# Translate written limits like "eight" into numbers Python can compare.
+NUMBER_WORDS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+}
+
+
+def find_validation_errors(player_prompt, suggestions):
+    """Check for blank answers, duplicates, and clear minimum letter counts."""
+    errors = []
+    answers = [suggestion["answer"].strip() for suggestion in suggestions]
+    if not all(answers):
+        errors.append("Every answer must have text.")
+
+    # Compare answers without caring about capitalization.
+    if len({answer.casefold() for answer in answers}) != len(answers):
+        errors.append("All three answers must be different.")
+
+    # This pattern recognizes phrases like "more than 8 letters" and
+    # "more than eight letters". A phrase like "no more than" is skipped.
+    written_numbers = "|".join(NUMBER_WORDS)
+    match = re.search(
+        rf"\b(?P<negated>(?:no|not)\s+)?more\s+than\s+"
+        rf"(?P<limit>[0-9]{{1,4}}|{written_numbers})\s+letters?\b",
+        player_prompt,
+        flags=re.IGNORECASE,
+    )
+    if match and not match.group("negated"):
+        limit_text = match.group("limit").lower()
+        limit = int(limit_text) if limit_text.isdecimal() else NUMBER_WORDS[limit_text]
+
+        for answer in answers:
+            # isalpha() counts letters and skips spaces, digits, and punctuation.
+            letter_count = sum(character.isalpha() for character in answer)
+            if letter_count <= limit:
+                errors.append(
+                    f"'{answer}' has {letter_count} letters, "
+                    f"but the prompt requires more than {limit}."
+                )
+
+    return errors
+
 
 def get_demo_suggestions():
     """
@@ -160,8 +218,8 @@ def get_openai_suggestions(player_prompt):
     result = response.output_parsed
     # just checking of a usable result was returned. if not, we raise the RuntimeError.
     if result is None:
-        raise RuntimeError("Failed to parse the response from OpenAI.") 
-    # here we are creating an empty list to hold the suggestions as dictionaries. this is so that it is easy to display.
+        raise RuntimeError("Failed to parse the response from OpenAI.")
+    # Turn the three named suggestions into the list the page displays.
     return response_to_suggestion_list(result)
 
 # here we are getting the suggestions from openai. or we are just getting the demo suggestions, depends on what the user chose.
@@ -180,69 +238,54 @@ def get_suggestions(player_prompt, provider):
     raise ValueError(f"Unknown provider: '{provider}'. Use 'demo' or 'openai' or 'ollama'.")
 
 def get_ollama_suggestions(player_prompt):
-    """
-    Ask the local Ollama model for three structured suggestions.
-    """
-    response = chat(
-        model=os.getenv("OLLAMA_MODEL", "qwen3.5:4b"),
+    """Ask Ollama for three suggestions and retry once if a check fails."""
+    correction = ""
+    errors = []
 
-        messages=[
-            {
-                "role": "system",
-                "content": SYSTEM_PROMPT,
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"Krillion prompt: {player_prompt}\n"
-                    "Return only the final structured answer. "
-                    "Do not include your internal reasoning."
-                ),
-            },
-        ],
-
-        # Require the response to follow our Pydantic structure.
-        format=CoachResponse.model_json_schema(),
-
-        # Disable Qwen's lengthy internal reasoning mode.
-        think=False,
-
-        # We are waiting for one complete response rather than
-        # receiving it piece by piece.
-        stream=False,
-
-        options={
-            # Lower randomness makes structured JSON more reliable.
-            "temperature": 0,
-
-            # Stop the model from generating thousands of tokens.
-            # Three short suggestions should fit within 2000 tokens.
-            "num_predict": 2000,
-        },
-
-        # Keep the model loaded for ten minutes after a request.
-        # This makes another request faster because the model does
-        # not immediately need to be loaded again.
-        keep_alive="10m",
-    )
-
-    content = response.message.content
-
-    # Give ourselves a clearer error than Pydantic's JSON error.
-    if not content:
-        raise RuntimeError(
-            "Ollama stopped without producing a final answer. "
-            f"Stop reason: {response.done_reason}"
+    for _ in range(2):
+        response = chat(
+            model=os.getenv("OLLAMA_MODEL", "qwen3.5:4b"),
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Krillion prompt: {player_prompt}\n"
+                        "Return only the final structured answer."
+                        f"{correction}"
+                    ),
+                },
+            ],
+            # Require the response to follow our Pydantic structure.
+            format=CoachResponse.model_json_schema(),
+            think=False,
+            stream=False,
+            options={"temperature": 0.2, "num_predict": 500},
+            keep_alive="10m",
         )
 
-    # Convert the JSON into a validated CoachResponse object.
-    result = CoachResponse.model_validate_json(content)
+        content = response.message.content
+        if not content or not content.strip():
+            raise RuntimeError(
+                "Ollama stopped without producing a final answer. "
+                f"Stop reason: {response.done_reason}"
+            )
 
-    # Convert the suggestions into dictionaries for Streamlit.
-    return [
-        suggestion.model_dump()
-        for suggestion in result.suggestions
-    ]
+        # Pydantic checks the response shape. Our Python checks look at the answers.
+        result = CoachResponse.model_validate_json(content)
+        suggestions = response_to_suggestion_list(result)
+        errors = find_validation_errors(player_prompt, suggestions)
+        if not errors:
+            return suggestions
+
+        problems = "\n".join(f"- {error}" for error in errors)
+        correction = (
+            "\n\nThe previous answers failed these checks:\n"
+            f"{problems}\n"
+            "Replace invalid answers before returning the three suggestions."
+        )
+
+    raise RuntimeError("Ollama's answers failed the checks twice. " + " ".join(errors))
 
 
 # now we actually set up the streamlit page. streamlit is a library that makes it easy to create web apps in python. we use it to create the user interface for our app.
